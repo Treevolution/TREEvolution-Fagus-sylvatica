@@ -1,0 +1,383 @@
+---
+title: "Adults vs Seedlings: Allele Frequency Difference & χ² Test — Stratified by Location"
+author: "Marieke Lenga"
+date: "2025-08-22"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: readable
+    df_print: paged
+    self_contained: true
+knitr:
+  opts_chunk:
+    eval: false      # show code, do not run
+    echo: true
+    message: false
+    warning: false
+---
+
+
+```{r setup, include=FALSE, eval = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+```
+
+**Aim**
+
+Test allele frequency differences between matched trees and seedlings using a paired comparison based on within-pair differences in ALT allele dosage.
+
+For each SNP:
+
+- Convert GT genotypes (0/0, 0/1, 1/1) into ALT allele dosages (0/1/2, NA).
+- Reconstruct matched tree–seedling pairs from the sample metadata.
+- Calculate ΔAF per pair as (Gseedling - Gtree)/2.
+- Perform a one-sample t-test across all valid tree–seedling pairs:
+  H0: mean(ΔAF) = 0
+- Summarize effect size as mean ΔAF across pairs.
+- Visualize results in a Manhattan plot of -log10(pt) for chromosomes 1–12.
+
+
+
+```{r, message=FALSE, warning=FALSE, eval = FALSE}
+# load libraries
+user_lib <- Sys.getenv("R_LIBS_USER")
+if (!nzchar(user_lib)) user_lib <- file.path(Sys.getenv("HOME"), "R", "%p-library", "%v")
+dir.create(user_lib, recursive = TRUE, showWarnings = FALSE)
+.libPaths(c(user_lib, .libPaths()))
+
+# Load packages
+req <- c("vcfR", "data.table", "dplyr", "ggplot2", "tibble", "tidyr")
+invisible(lapply(req, require, character.only = TRUE))
+
+date_tag <- format(Sys.Date(), "%y%m%d")
+
+```
+
+**Input Data & Folders**
+
+```{r, message=FALSE, warning=FALSE, eval = FALSE}
+# Load files
+meta_file <- "data/250711_metadata_filtered_all.csv"
+vcf_file  <- "data/DR2_filtered_data/250711_filtered_maf005_all.DR2_08.vcf.gz"
+
+meta <- data.table::fread(meta_file)
+# show counts of adults vs seedlings (plus any NAs)
+table(meta$tree_seedling, useNA="ifany")  # Meta data must contain new_sample_number and tree_seedling ∈ {tree,seedling}
+
+# Output folders
+dir.create("plots/allele_freq_diff", recursive=TRUE, showWarnings=FALSE)
+cache_dir <- "rds_objects/allele_freq_diff"; dir.create(cache_dir, recursive=TRUE, showWarnings=FALSE)
+
+```
+
+**Create functions**
+
+The following functions convert GT genotypes to ALT allele dosages and perform
+a one-sample t-test per SNP on ΔAF across matched tree–seedling pairs.
+
+```{r, GT, message=FALSE, warning=FALSE, eval = FALSE}
+
+# Function to convert GT field (e.g. "0/1","1|1","./.") to ALT allele counts (0,1,2,NA)
+gt_to_alt <- function(gt) {
+  dt <- data.table::as.data.table(gt)       # turn genotype matrix into data.table
+  dt[] <- lapply(dt, function(z){           # for each column (sample)…
+    z[is.na(z) | z %in% c("./.", ".|.", ".")] <- NA   # mark missing genotypes as NA
+    as.integer(substr(z,1,1)) + as.integer(substr(z,3,3)) # sum alleles, e.g. "0/1" → 1
+  })
+  as.matrix(dt)                             # back to numeric matrix
+}
+
+# one-sample t-test per SNP on ΔAF across tree–seedling pairs: H0 mean(ΔAF) = 0
+ttest_rows <- function(mat_delta){
+
+  nr <- nrow(mat_delta)
+
+  mu    <- numeric(nr)   # mean DeltaAF
+  pval  <- numeric(nr)   # p-value
+  n_eff <- integer(nr)   # number of usable pairs
+
+  for(i in seq_len(nr)){
+
+    x <- mat_delta[i, ]
+    x <- x[is.finite(x)]   # remove NA / NaN
+
+    n_eff[i] <- length(x)
+    mu[i]    <- if(length(x)) mean(x) else NA_real_
+
+    pval[i]  <- if(length(x) >= 2) t.test(x, mu = 0)$p.value else 1
+  }
+
+  list(mu = mu, p = pval, n_eff = n_eff)
+}
+
+
+```
+
+Genotype dosages are encoded as:
+
+| Genotype | ALT dosage |
+|----------|------------|
+| 0/0 | 0 |
+| 0/1 | 1 |
+| 1/1 | 2 |
+
+Possible ΔAF values per pair are:
+
+| ΔAF value | Interpretation |
+|-----------|----------------|
+| -1   | ALT allele present only in tree |
+| -0.5 | tree has one more ALT allele |
+| 0    | no difference |
+| 0.5  | seedling has one more ALT allele |
+| 1    | ALT allele present only in seedling |
+
+For each SNP the following values are returned:
+
+| Value | Meaning |
+|------|--------|
+| mean_deltaAF | mean ΔAF across pairs |
+| p_t | p-value of the one-sample t-test |
+| n_eff | number of valid pairs used |
+
+**Build Genotype Matrices**
+
+```{r, build genotype matrices, message=FALSE, warning=FALSE, eval = FALSE}
+
+# read VCF & GT
+vcf <- vcfR::read.vcfR(vcf_file)                               
+gt  <- vcfR::extract.gt(vcf, element = "GT", as.numeric = FALSE) 
+
+# define groups from metadata
+adults    <- intersect(meta$new_sample_number[meta$tree_seedling == "tree"],     colnames(gt))
+seedlings <- intersect(meta$new_sample_number[meta$tree_seedling == "seedling"], colnames(gt))
+
+# call the function to convert GT → ALT (0/1/2/NA)
+gtA <- gt_to_alt(gt[, adults,    drop = FALSE])
+gtS <- gt_to_alt(gt[, seedlings, drop = FALSE])
+
+# SNP map
+snp <- tibble::tibble(
+  CHROM = trimws(vcf@fix[,"CHROM"]),
+  POS   = as.integer(vcf@fix[,"POS"]),
+  ID    = paste(trimws(vcf@fix[,"CHROM"]), vcf@fix[,"POS"], sep = "_")
+)
+
+# counts
+nSNP <- nrow(snp)
+nSNP
+
+
+```
+
+SNP Map:
+
+| CHROM | POS    | ID        |
+| ----- | ------ | --------- |
+| 1     | 12345  | 1\_12345  |
+| 1     | 56789  | 1\_56789  |
+| 2     | 101112 | 2\_101112 |
+
+This SNP map is used to later:
+
++ join results back to chromosome/position,
+
++ order SNPs for Manhattan plots,
+
++ export tables with IDs
+
+**Build matched tree–seedling pairs**
+```{r, build pairs, message=FALSE, warning=FALSE, eval = FALSE}
+
+meta_gt <- meta |>
+  dplyr::filter(new_sample_number %in% c(colnames(gtA), colnames(gtS)))
+
+pair_meta <- meta_gt |>
+  dplyr::filter(!is.na(sample_ID_renamed)) |>
+  dplyr::select(new_sample_number, sample_ID_renamed, Location, tree_seedling, survived_yes_no) |>
+  dplyr::mutate(
+    prefix = sub("[ts][0-9]+$", "", sample_ID_renamed),
+    pairno = sub("^.*[ts]", "", sample_ID_renamed),
+    type = dplyr::case_when(
+      grepl("t[0-9]+$", sample_ID_renamed) ~ "tree",
+      grepl("s[0-9]+$", sample_ID_renamed) ~ "seedling",
+      TRUE ~ NA_character_
+    )
+  )
+
+pair_table <- pair_meta |>
+  tidyr::pivot_wider(
+    id_cols = c(prefix, pairno),
+    names_from = type,
+    values_from = new_sample_number
+  ) |>
+  dplyr::filter(!is.na(tree), !is.na(seedling)) |>
+  dplyr::filter(tree %in% colnames(gtA), seedling %in% colnames(gtS))
+
+loc_tree <- meta_gt |>
+  dplyr::filter(tree_seedling == "tree") |>
+  dplyr::select(tree = new_sample_number, Location) |>
+  dplyr::distinct(tree, .keep_all = TRUE)
+
+seed_surv <- meta_gt |>
+  dplyr::filter(tree_seedling == "seedling") |>
+  dplyr::select(seedling = new_sample_number, survived_yes_no) |>
+  dplyr::distinct(seedling, .keep_all = TRUE)
+
+pair_table <- pair_table |>
+  dplyr::left_join(loc_tree, by = "tree") |>
+  dplyr::left_join(seed_surv, by = "seedling")
+
+n_pairs <- nrow(pair_table)
+n_pairs
+
+```
+
+Matched pairs were reconstructed from `sample_ID_renamed`. Only complete pairs with both a tree and a seedling present in the genotype matrices were retained.
+
+**Compute ΔAF**
+
+ΔAF is calculated for each SNP and matched pair as `(Gseedling - Gtree) / 2`, resulting in a matrix with SNPs in rows and matched pairs in columns.
+
+```{r, deltaAF, message=FALSE, warning=FALSE, eval = FALSE}
+
+tree_ids <- pair_table$tree
+seed_ids <- pair_table$seedling
+
+mT <- gtA[, tree_ids, drop = FALSE]
+mS <- gtS[, seed_ids, drop = FALSE]
+
+deltaAF <- (mS - mT) / 2
+
+dim(deltaAF)
+
+```
+
+
+**Results Table**
+
+```{r, paired results, message=FALSE, warning=FALSE, eval = FALSE}
+
+tt <- ttest_rows(deltaAF)
+
+res_paired <- tibble::tibble(
+  ID = snp$ID,
+  CHROM = snp$CHROM,
+  POS = snp$POS,
+  mean_deltaAF = tt$mu,
+  p_t = tt$p,
+  padj_fdr = p.adjust(tt$p, method = "BH"),
+  padj_bonf = p.adjust(tt$p, method = "bonferroni"),
+  n_eff = tt$n_eff,
+  n_pairs = ncol(deltaAF)
+)
+
+out_tsv <- sprintf(
+  "plots/allele_freq_diff/%s_paired_ttest_DeltaAF_all.tsv",
+  date_tag
+)
+
+data.table::fwrite(res_paired, out_tsv, sep = "\t")
+
+head(res_paired, 10)
+
+
+```
+
+The results table contains one row per SNP with chromosome, position, mean ΔAF, p-value, multiple-testing corrected p-values, and the number of valid pairs used.
+
+Positive `mean_deltaAF` values indicate higher ALT allele dosage in seedlings, negative values indicate higher ALT allele dosage in trees, and values near 0 indicate little average difference between paired individuals.
+
+**Manhattan plot (CHR 1–12)**
+
+The dashed line is the Bonferroni threshold.
+
+```{r, plot, message=FALSE, warning=FALSE, eval = FALSE}
+
+# keep chr 1 to 12 and build cumulative positions
+main_chr <- as.character(1:12)
+
+snp2 <- res_paired |>
+  dplyr::mutate(CHROM = factor(as.character(CHROM), levels = main_chr))
+
+mask_main <- !is.na(snp2$CHROM)
+plot_base <- snp2[mask_main, ]
+
+chrom_sizes <- plot_base |>
+  dplyr::group_by(CHROM) |>
+  dplyr::summarise(L = max(POS), .groups = "drop") |>
+  dplyr::arrange(CHROM) |>
+  dplyr::mutate(offset = dplyr::lag(cumsum(L), default = 0))
+
+plot_base <- plot_base |>
+  dplyr::left_join(chrom_sizes, by = "CHROM") |>
+  dplyr::mutate(
+    BPcum = POS + offset,
+    logp = -log10(pmax(p_t, .Machine$double.xmin))
+  )
+
+chr_labs <- chrom_sizes |>
+  dplyr::transmute(CHROM, mid = offset + L / 2)
+
+bonf_thr <- -log10(0.05 / nSNP)
+
+fdr_p <- max(plot_base$p_t[p.adjust(plot_base$p_t, method = "BH") <= 0.05], na.rm = TRUE)
+fdr_thr <- if (is.finite(fdr_p)) -log10(fdr_p) else NA_real_
+
+p1 <- ggplot2::ggplot(plot_base, ggplot2::aes(BPcum, logp, color = CHROM)) +
+  ggplot2::geom_point(size = 0.7, alpha = 0.6) +
+  ggplot2::geom_hline(yintercept = bonf_thr, linetype = "dashed") +
+  ggplot2::geom_hline(yintercept = fdr_thr, linetype = "dotted") +
+  ggplot2::scale_x_continuous(
+    breaks = chr_labs$mid,
+    labels = paste0("CHR", as.character(chr_labs$CHROM))
+  ) +
+  ggplot2::coord_cartesian(ylim = c(0, 30)) +
+  ggplot2::theme_classic() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
+    panel.grid.major.x = ggplot2::element_blank(),
+    legend.position = "none"
+  ) +
+  ggplot2::labs(
+    title = "Paired t-test on DeltaAF",
+    subtitle = paste0(
+      "Bonferroni @ ", round(bonf_thr, 2),
+      if (is.finite(fdr_thr)) paste0(" | FDR @ ", round(fdr_thr, 2)) else " | FDR = NA"
+    ),
+    x = "Chromosome",
+    y = expression(-log[10](p[t]))
+  )
+
+print(p1)
+
+out_plot <- sprintf(
+  "plots/allele_freq_diff/%s_paired_ttest_DeltaAF_manhattan.pdf",
+  date_tag
+)
+
+ggplot2::ggsave(out_plot, p1, width = 10, height = 5)
+
+
+```
+
+***Subset dataset***
+
+Subset-specific analyses can be performed by filtering `pair_table` and applying the same paired t-test to the corresponding columns of `deltaAF`.
+
+```{r, subsets, message=FALSE, warning=FALSE, eval = FALSE}
+# example: filter pairs for ALB only
+idx <- which(pair_table$Location == "ALB")
+deltaAF_ALB <- deltaAF[, idx, drop = FALSE]
+
+# run paired test on subset
+tt_ALB <- ttest_rows(deltaAF_ALB)
+
+# example: filter pairs for surviving seedlings only
+idx <- which(pair_table$survived_yes_no == "yes")
+deltaAF_survived <- deltaAF[, idx, drop = FALSE]
+
+# run paired test on subset
+tt_survived <- ttest_rows(deltaAF_survived)
+```
+

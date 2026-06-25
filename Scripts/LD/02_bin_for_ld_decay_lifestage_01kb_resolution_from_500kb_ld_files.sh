@@ -17,7 +17,7 @@ OUTDIR="data/ld_decay_binned"
 mkdir -p "${OUTDIR}"
 
 # bin size
-BINS=(1)
+BINS=(5)
 
 # decompression
 DECOMP="zcat"

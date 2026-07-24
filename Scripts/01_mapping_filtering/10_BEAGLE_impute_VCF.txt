@@ -1,0 +1,130 @@
+#!/bin/bash
+#SBATCH --job-name=beagle_wp1
+#SBATCH --output=/logs/beagle_wp1_%j.out
+#SBATCH --error=/logs/beagle_wp1_%j.err
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=28
+#SBATCH --time=36:00:00
+#SBATCH --mem=120G
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=mail
+
+# This script phases regional reference panels, imputes target samples with Beagle 5.5, and merges the regional results.
+
+
+set -euo pipefail
+
+echo "$SLURM_JOB_ID"
+
+module load bio/bcftools/1.21
+module load bio/htslib/1.21
+module load devel/java_jdk/21.0.2
+
+THREADS="${SLURM_CPUS_PER_TASK:-28}"
+BEAGLE="/Tools/beagle.27Feb25.75f.jar"
+
+BASE_DIR="/data/wp1_fastq"
+REF="${BASE_DIR}/missingness_filtering/wp1_missingness_filtered.vcf.gz"
+TARGET="${BASE_DIR}/soft_filtering/wp1_filtered.vcf.gz"
+OUTDIR="${BASE_DIR}/beagle"
+
+mkdir -p "$OUTDIR"
+cd "$OUTDIR"
+
+test -s "$BEAGLE"
+test -s "$REF"
+test -s "$TARGET"
+
+for loc in ALB HAI SCH; do
+  test -s "ref_samples_${loc}.txt"
+  test -s "target_samples_${loc}.txt"
+
+  # Split reference
+  bcftools view \
+    --threads "$THREADS" \
+    -S "ref_samples_${loc}.txt" \
+    -Oz -o "ref_${loc}.vcf.gz" \
+    "$REF"
+
+  bcftools index -f -t "ref_${loc}.vcf.gz"
+
+  # Phase reference
+  java -Xmx110g -jar "$BEAGLE" \
+    gt="ref_${loc}.vcf.gz" \
+    out="ref_${loc}_phased" \
+    nthreads="$THREADS"
+
+  # Restore header
+  bcftools view -h "ref_${loc}.vcf.gz" > "header_${loc}.txt"
+
+  bcftools reheader \
+    -h "header_${loc}.txt" \
+    -o "ref_${loc}_fixed.vcf.gz" \
+    "ref_${loc}_phased.vcf.gz"
+
+  bcftools index -f -t "ref_${loc}_fixed.vcf.gz"
+
+  # Split target
+  bcftools view \
+    --threads "$THREADS" \
+    -S "target_samples_${loc}.txt" \
+    -Oz -o "target_${loc}.vcf.gz" \
+    "$TARGET"
+
+  bcftools index -f -t "target_${loc}.vcf.gz"
+
+  # Find contigs
+  bcftools query -f '%CHROM\n' "ref_${loc}_fixed.vcf.gz" \
+    | sort | uniq -c | awk '$1 > 1 {print $2}' \
+    > "ref_contigs_${loc}.txt"
+
+  bcftools query -f '%CHROM\n' "target_${loc}.vcf.gz" \
+    | sort | uniq -c | awk '$1 > 1 {print $2}' \
+    > "target_contigs_${loc}.txt"
+
+  ref_regions=$(paste -sd, "ref_contigs_${loc}.txt")
+  target_regions=$(paste -sd, "target_contigs_${loc}.txt")
+
+  # Filter contigs
+  bcftools view \
+    --threads "$THREADS" \
+    -r "$ref_regions" \
+    -Oz -o "ref_${loc}_filtered.vcf.gz" \
+    "ref_${loc}_fixed.vcf.gz"
+
+  bcftools view \
+    --threads "$THREADS" \
+    -r "$target_regions" \
+    -Oz -o "target_${loc}_filtered.vcf.gz" \
+    "target_${loc}.vcf.gz"
+
+  bcftools index -f -t "ref_${loc}_filtered.vcf.gz"
+  bcftools index -f -t "target_${loc}_filtered.vcf.gz"
+
+  # Impute target
+  java -Xmx110g -jar "$BEAGLE" \
+    gt="target_${loc}_filtered.vcf.gz" \
+    ref="ref_${loc}_filtered.vcf.gz" \
+    out="imputed_${loc}" \
+    impute=true \
+    nthreads="$THREADS"
+
+  # Sort output
+  bcftools sort \
+    --threads "$THREADS" \
+    -Oz -o "imputed_${loc}_sorted.vcf.gz" \
+    "imputed_${loc}.vcf.gz"
+
+  bcftools index -f -t "imputed_${loc}_sorted.vcf.gz"
+done
+
+# Merge regions
+bcftools merge \
+  --threads "$THREADS" \
+  -Oz -o wp1_imputed.vcf.gz \
+  imputed_{ALB,HAI,SCH}_sorted.vcf.gz
+
+bcftools index -f -t wp1_imputed.vcf.gz
+
+echo "Beagle imputation done"

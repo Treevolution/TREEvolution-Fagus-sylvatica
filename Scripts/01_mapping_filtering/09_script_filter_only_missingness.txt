@@ -1,0 +1,79 @@
+#!/bin/bash
+#SBATCH --job-name=missing_wp1
+#SBATCH --output=/logs/missing_wp1_%j.out
+#SBATCH --error=/logs/missing_wp1_%j.err
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --time=16:00:00
+#SBATCH --mem=32G
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=mail
+
+# This script removes samples with more than 60% missing data and variants with more than 20% missing genotypes.
+
+set -euo pipefail
+
+echo "$SLURM_JOB_ID"
+
+module load bio/vcftools/0.1.17
+module load bio/htslib/1.21
+module load bio/bcftools/1.21
+
+BASE_DIR="/data/wp1_fastq"
+VCF="${BASE_DIR}/hard_filtering/wp1_hardfiltered_no_PL_DV.vcf.gz"
+OUTDIR="${BASE_DIR}/missingness_filtering"
+
+mkdir -p "$OUTDIR"
+cd "$OUTDIR"
+
+test -s "$VCF"
+test -s "${VCF}.tbi"
+
+# Sample missingness
+vcftools \
+  --gzvcf "$VCF" \
+  --missing-indv \
+  --out sample_missingness
+
+# List samples
+awk 'NR > 1 && $5 > 0.6 {print $1}' \
+  sample_missingness.imiss \
+  > samples_remove.txt
+
+echo "Samples removed:"
+wc -l samples_remove.txt
+
+# Remove samples
+if [[ -s samples_remove.txt ]]; then
+  vcftools \
+    --gzvcf "$VCF" \
+    --remove samples_remove.txt \
+    --recode \
+    --recode-INFO-all \
+    --stdout \
+  | bgzip -c > samples_filtered.vcf.gz
+else
+  cp "$VCF" samples_filtered.vcf.gz
+fi
+
+bcftools index -t samples_filtered.vcf.gz
+
+# Filter variants
+vcftools \
+  --gzvcf samples_filtered.vcf.gz \
+  --max-missing 0.8 \
+  --recode \
+  --recode-INFO-all \
+  --stdout \
+| bgzip -c > wp1_missingness_filtered.vcf.gz
+
+bcftools index -t wp1_missingness_filtered.vcf.gz
+
+echo "Final samples:"
+bcftools query -l wp1_missingness_filtered.vcf.gz | wc -l
+
+echo "Final variants:"
+bcftools index -n wp1_missingness_filtered.vcf.gz
+
+echo "Missingness filtering done"

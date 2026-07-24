@@ -8,7 +8,6 @@ The code here was used to perform the analysis and derive the figures included i
 ## Contents of this readme
 
 + overview
-+ workflow
 + scripts
 + metadata 
 

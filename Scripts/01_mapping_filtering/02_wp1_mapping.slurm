@@ -25,7 +25,7 @@ module load bio/bwa/0.7.19
 
 # paths
 BASE_DIR="/data/wp1_fastq"
-ref="/data/ref/GCA_964211995.1_renamed.fasta"
+ref="/data/ref/GCA_907173295.1_Bhaga_Chr_genomic_unique.fasta"
 
 cd "$BASE_DIR"
 

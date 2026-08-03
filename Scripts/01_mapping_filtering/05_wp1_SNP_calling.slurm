@@ -19,7 +19,7 @@ module load bio/samtools/1.21
 module load bio/bcftools/1.21
 
 BASE_DIR="/data/wp1_fastq"
-REF="/ref/GCA_964211995.1_renamed.fasta"
+REF="/data/ref/GCA_907173295.1_Bhaga_Chr_genomic_unique.fasta"
 CHROMS="/data/ref/chrom_list.txt"
 BAMLIST="${BASE_DIR}/BAMLIST_wp1"
 

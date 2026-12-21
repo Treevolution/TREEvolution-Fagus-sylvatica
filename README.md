@@ -18,7 +18,7 @@ Climate change is increasing drought and heat stress in European forests, raisin
 Lenga, M., Opgenoorth, L., Heer, K., Lampei, C.*, Schreiber, M.*: Early establishment acts as a selective filter shaping climate-associated genomic variation in European beech
 
 ## Support
-We will be happy to get your feedback and address your questions in relation to this repository and its components. Please, feel free to contact us at marieke.lenga@biologie.uni-marburg.de
+We will be happy to get your feedback and address your questions in relation to this repository and its components. Please, feel free to contact us at m.lenga1709@gmail.com
 
 ## Authors contributions and acknowledgment
 M.S, C.L., L.O. and K.H. conceptualized the study and led funding acquisition. M.L. led the investigation and project administration. M.L. coordinated and lead the experimental work, curated the data and led visualization.
